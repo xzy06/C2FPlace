@@ -1,11 +1,97 @@
 import copy
 import os
 import random
+from itertools import count
 
 import numpy as np
+from numba import njit
 
 from place_db import PlaceDB
 from evaluator import Evaluator, _numba_hpwl
+
+
+@njit(cache=True)
+def _coarse_minima(occupied, costs_x, costs_y, weights, w, h):
+    """Find minimum-cost legal sites in the original row-major order."""
+    width, height = occupied.shape
+    nx, ny = width - w + 1, height - h + 1
+    integral = np.zeros((width + 1, height + 1), dtype=np.int64)
+    for x in range(width):
+        row_sum = 0
+        for y in range(height):
+            row_sum += occupied[x, y]
+            integral[x + 1, y + 1] = integral[x, y + 1] + row_sum
+
+    best = np.inf
+    count = 0
+    minima = np.empty(nx * ny, dtype=np.int64)
+    for x in range(nx):
+        for y in range(ny):
+            overlap = (
+                integral[x + w, y + h] - integral[x, y + h]
+                - integral[x + w, y] + integral[x, y]
+            )
+            if overlap:
+                continue
+            cost = 0.0
+            # Preserve the original per-net addition order and float ties.
+            for net in range(len(weights)):
+                cost += (costs_x[net, x] + costs_y[net, y]) * weights[net]
+            if cost < best:
+                best = cost
+                count = 0
+            if cost == best:
+                minima[count] = x * ny + y
+                count += 1
+    return minima[:count]
+
+
+
+@njit(cache=True)
+def _overlap_area(rectangles):
+    overlap = 0.0
+    for i in range(len(rectangles)):
+        x, y, w, h = rectangles[i]
+        for j in range(i):
+            px, py, pw, ph = rectangles[j]
+            iw = min(x + w, px + pw) - max(x, px)
+            ih = min(y + h, py + ph) - max(y, py)
+            if iw > 0 and ih > 0:
+                overlap += iw * ih
+    return overlap
+
+
+@njit(cache=True)
+def _add_macro_to_net_bounds(bounds, net_ids, offsets, x, y):
+    for i, net in enumerate(net_ids):
+        px = x + offsets[i, 0]
+        py = y + offsets[i, 1]
+        bounds[net, 0] = min(bounds[net, 0], px)
+        bounds[net, 1] = max(bounds[net, 1], px)
+        bounds[net, 2] = min(bounds[net, 2], py)
+        bounds[net, 3] = max(bounds[net, 3], py)
+
+
+@njit(cache=True)
+def _cost_terms_from_net_bounds(bounds, net_ids, offsets, weights, base_x, base_y):
+    costs_x = np.empty((len(net_ids), len(base_x)), dtype=np.float64)
+    costs_y = np.empty((len(net_ids), len(base_y)), dtype=np.float64)
+    selected_weights = np.empty(len(net_ids), dtype=np.float64)
+    count = 0
+    for i, net in enumerate(net_ids):
+        min_x, max_x, min_y, max_y = bounds[net]
+        if min_x == np.inf:
+            continue
+        for x in range(len(base_x)):
+            pin_x = base_x[x] + offsets[i, 0]
+            costs_x[count, x] = max(max_x, pin_x) - min(min_x, pin_x)
+        for y in range(len(base_y)):
+            pin_y = base_y[y] + offsets[i, 1]
+            costs_y[count, y] = max(max_y, pin_y) - min(min_y, pin_y)
+        selected_weights[count] = weights[net]
+        count += 1
+    return costs_x[:count], costs_y[:count], selected_weights[:count]
+
 
 class Individual:
     def __init__(self, genotype, phenotype=None, fitness=None, hpwl=None, overlap=None, congestion=None):
@@ -23,12 +109,14 @@ class ValidationResult:
         self.overlap = overlap
 
 class C2FPlaceEA:
+    CONVERGENCE_WINDOW = 5000
+    CONVERGENCE_GAIN = 0.005
 
     def __init__(self, placedb, pop_size=20,
                  tournament_size=5, mutation_rate=0.3,
                  coarse_grid_size=224,
                  lambda_cong=1e-4, lambda_overlap=1e6,
-                 greedy_iter=2, stage1_iters=100, stage2_iters=100, stage3_iters=0,
+                 greedy_iter=2, stage1_iters=100, stage2_iters=None, stage3_iters=0,
                  stage3_order="node_id", stage3_mode="both_2",
                  ripup_ratio=0.2,
                  ripup_strategy="random",
@@ -36,10 +124,12 @@ class C2FPlaceEA:
                  replace_order="auto",
                  random_init_order=False,
                  ripup_ratio_strategy="fixed",
-                 seed=42):
+                 seed=42, coarse_only=False, hpwl_only=False):
         random.seed(seed)
         np.random.seed(seed)
         self.seed = seed
+        self.coarse_only = coarse_only
+        self.hpwl_only = hpwl_only
         self.placedb = placedb
 
         self.global_grid_size = placedb.global_grid_size
@@ -101,6 +191,20 @@ class C2FPlaceEA:
 
         self.node_name_to_idx = self.evaluator.node_name_to_idx
         self.node_to_nets = self.evaluator.node_to_nets
+        self.net_weights = np.asarray(self.evaluator.net_weights, dtype=np.float64)
+        # Keep the evaluator's net order to preserve cost summation and ties.
+        self.pin_nets = [np.asarray(nets, dtype=np.int64) for nets in self.node_to_nets]
+        pin_offsets = [[] for _ in range(self.num_nodes)]
+        for nodes, offsets in zip(self.evaluator.net_to_nodes, self.evaluator.net_pin_offsets):
+            for name, offset in zip(nodes, offsets):
+                pin_offsets[self.node_name_to_idx[name]].append(offset)
+        self.pin_offsets = [np.asarray(offsets, dtype=np.float64).reshape(-1, 2)
+                            for offsets in pin_offsets]
+        self.macro_dimensions = np.asarray(
+            [(self.node_info[self.node_id_to_name[i]]["x"],
+              self.node_info[self.node_id_to_name[i]]["y"]) for i in range(self.num_nodes)],
+            dtype=np.float64,
+        ).reshape(-1, 2)
 
         self.global_cell_width = self.chip_width / self.global_grid_size
         self.global_cell_height = self.chip_height / self.global_grid_size
@@ -142,7 +246,7 @@ class C2FPlaceEA:
                 "max_yf": max_yf,
             })
 
-    def validate_individual(self, individual, overlap_tolerance=0.0):
+    def validate_individual(self, individual, overlap_tolerance=0.0, *, evaluated_overlap=None):
         errors = []
         phenotype = individual.phenotype
         if phenotype is None:
@@ -151,8 +255,7 @@ class C2FPlaceEA:
         if len(phenotype) != self.num_nodes:
             errors.append(f"phenotype length {len(phenotype)} does not match node count {self.num_nodes}")
 
-        placed_modules = []
-        overlap = 0.0
+        rectangles = []
         for idx in range(min(len(phenotype), self.num_nodes)):
             pos = phenotype[idx]
             node_name = self.node_id_to_name[idx]
@@ -171,13 +274,13 @@ class C2FPlaceEA:
                 errors.append(
                     f"{node_name} is out of bounds: ({x:.2f}, {y:.2f}, {width:.2f}, {height:.2f})"
                 )
-            for _, px, py, pw, ph in placed_modules:
-                inter_w = min(x + width, px + pw) - max(x, px)
-                inter_h = min(y + height, py + ph) - max(y, py)
-                if inter_w > 0 and inter_h > 0:
-                    overlap += inter_w * inter_h
-            placed_modules.append((node_name, x, y, width, height))
+            if evaluated_overlap is None:
+                rectangles.append((x, y, width, height))
 
+        # A freshly scored candidate can share its exact overlap calculation.
+        overlap = evaluated_overlap
+        if overlap is None:
+            overlap = _overlap_area(np.asarray(rectangles, dtype=np.float64).reshape(-1, 4))
         if overlap > overlap_tolerance:
             errors.append(f"placement overlap {overlap:.6g} exceeds tolerance {overlap_tolerance:.6g}")
         return ValidationResult(len(errors) == 0, errors, overlap)
@@ -349,15 +452,9 @@ class C2FPlaceEA:
         pos = positions[0]
         return int(pos[0]), int(pos[1])
 
-    def _compute_cost_map(self, idx, gx_values, gy_values, phenotype):
-        gx_values = np.asarray(gx_values, dtype=np.float64)
-        gy_values = np.asarray(gy_values, dtype=np.float64)
-        cost_map = np.zeros((len(gx_values), len(gy_values)), dtype=np.float64)
-        if len(gx_values) == 0 or len(gy_values) == 0:
-            return cost_map
-
-        base_x = gx_values[:, None] * self.global_cell_width
-        base_y = gy_values[None, :] * self.global_cell_height
+    def _axis_cost_terms(self, idx, gx_values, gy_values, phenotype):
+        base_x = np.asarray(gx_values, dtype=np.float64) * self.global_cell_width
+        base_y = np.asarray(gy_values, dtype=np.float64) * self.global_cell_height
 
         for net_idx in self.node_to_nets[idx]:
             nodes = self.evaluator.net_to_nodes[net_idx]
@@ -388,8 +485,13 @@ class C2FPlaceEA:
             max_y = max(other_y)
             hpwl_x = np.maximum(max_x, cand_x) - np.minimum(min_x, cand_x)
             hpwl_y = np.maximum(max_y, cand_y) - np.minimum(min_y, cand_y)
-            cost_map += (hpwl_x + hpwl_y) * self.evaluator.net_weights[net_idx]
+            yield hpwl_x, hpwl_y, self.evaluator.net_weights[net_idx]
 
+    def _compute_cost_map(self, idx, gx_values, gy_values, phenotype):
+        cost_map = np.zeros((len(gx_values), len(gy_values)), dtype=np.float64)
+        if cost_map.size:
+            for hpwl_x, hpwl_y, weight in self._axis_cost_terms(idx, gx_values, gy_values, phenotype):
+                cost_map += (hpwl_x[:, None] + hpwl_y[None, :]) * weight
         return cost_map
 
     def _select_min_cost_position(self, hpwl_increment, overlap, gx_values, gy_values):
@@ -431,22 +533,44 @@ class C2FPlaceEA:
             for ix, iy in np.argwhere(legal_mask)
         }
 
-    def _coarse_greedy_place(self, idx, phenotype, coarse_occupied):
+    def _new_net_bounds(self):
+        return np.tile([np.inf, -np.inf, np.inf, -np.inf], (len(self.net_weights), 1))
+
+    def _extend_net_bounds(self, bounds, idx, gx, gy):
+        _add_macro_to_net_bounds(
+            bounds, self.pin_nets[idx], self.pin_offsets[idx],
+            gx * self.global_cell_width, gy * self.global_cell_height,
+        )
+
+    def _coarse_greedy_place(self, idx, phenotype, coarse_occupied, net_bounds=None):
 
         span = self.node_grid_spans[idx]
         w_c = span["w_c"]
         h_c = span["h_c"]
-        legal_mask = self._legal_placement_mask(coarse_occupied, w_c, h_c)
-        if legal_mask.size == 0 or not legal_mask.any():
+        nx = coarse_occupied.shape[0] - w_c + 1
+        ny = coarse_occupied.shape[1] - h_c + 1
+        if nx <= 0 or ny <= 0:
             return None
-        overlap = (~legal_mask).astype(np.int8)
 
-        coarse_x = np.arange(overlap.shape[0])
-        coarse_y = np.arange(overlap.shape[1])
-        gx_values = coarse_x * self.fine_grids_per_coarse_cell
-        gy_values = coarse_y * self.fine_grids_per_coarse_cell
-        wl_incre = self._compute_cost_map(idx, gx_values, gy_values, phenotype)
-        return self._select_min_cost_position(wl_incre, overlap, gx_values, gy_values)
+        step = self.fine_grids_per_coarse_cell
+        gx_values = np.arange(nx) * step
+        gy_values = np.arange(ny) * step
+        if net_bounds is None:
+            terms = list(self._axis_cost_terms(idx, gx_values, gy_values, phenotype))
+            costs_x = np.asarray([x for x, _, _ in terms], dtype=np.float64).reshape(-1, nx)
+            costs_y = np.asarray([y for _, y, _ in terms], dtype=np.float64).reshape(-1, ny)
+            weights = np.asarray([weight for _, _, weight in terms], dtype=np.float64)
+        else:
+            costs_x, costs_y, weights = _cost_terms_from_net_bounds(
+                net_bounds, self.pin_nets[idx], self.pin_offsets[idx], self.net_weights,
+                gx_values * self.global_cell_width, gy_values * self.global_cell_height,
+            )
+        minima = _coarse_minima(coarse_occupied, costs_x, costs_y, weights, w_c, h_c)
+        if not len(minima):
+            return None
+        choice = int(minima[random.randrange(len(minima))])
+        x, y = divmod(choice, ny)
+        return x * step, y * step
 
     def _fine_greedy_place(self, idx, phenotype, fine_occupied, coarse_gx, coarse_gy):
 
@@ -683,7 +807,11 @@ class C2FPlaceEA:
 
         phenotype = [None] * self.num_nodes
         coarse_occupied = np.zeros((self.coarse_grid_size, self.coarse_grid_size), dtype=bool)
-        fine_occupied = np.zeros((self.global_grid_size, self.global_grid_size), dtype=bool)
+        fine_occupied = None if self.coarse_only else np.zeros(
+            (self.global_grid_size, self.global_grid_size), dtype=bool
+        )
+
+        net_bounds = self._new_net_bounds() if self.coarse_only else None
 
         for idx in range(self.num_nodes):
             if idx in ripup_set:
@@ -699,8 +827,11 @@ class C2FPlaceEA:
             solution[idx] = (xc, yc, xf, yf)
 
             phenotype[idx] = (gx, gy)
+            if net_bounds is not None:
+                self._extend_net_bounds(net_bounds, idx, gx, gy)
             self._mark_occupied(coarse_occupied, xc, yc, span["w_c"], span["h_c"])
-            self._mark_occupied(fine_occupied, gx, gy, span["w_g"], span["h_g"])
+            if fine_occupied is not None:
+                self._mark_occupied(fine_occupied, gx, gy, span["w_g"], span["h_g"])
 
         ripup_sorted = self._replacement_indices(ripup_indices, preserve_order)
 
@@ -718,18 +849,22 @@ class C2FPlaceEA:
             cnt += 1
             if self._verbose_mutation:
                 print(f"placing {cnt}-th macro")
-            best_pos = self._coarse_greedy_place(idx, phenotype, coarse_occupied)
+            best_pos = self._coarse_greedy_place(idx, phenotype, coarse_occupied, net_bounds)
             if best_pos is None:
                 return None, None
 
-            best_pos = self._fine_greedy_place(idx, phenotype, fine_occupied, best_pos[0], best_pos[1])
+            if fine_occupied is not None:
+                best_pos = self._fine_greedy_place(idx, phenotype, fine_occupied, best_pos[0], best_pos[1])
 
             phenotype[idx] = best_pos
+            if net_bounds is not None:
+                self._extend_net_bounds(net_bounds, idx, *best_pos)
 
             new_xc = best_pos[0] // self.fine_grids_per_coarse_cell
             new_yc = best_pos[1] // self.fine_grids_per_coarse_cell
             self._mark_occupied(coarse_occupied, new_xc, new_yc, w_c, h_c)
-            self._mark_occupied(fine_occupied, best_pos[0], best_pos[1], w_g, h_g)
+            if fine_occupied is not None:
+                self._mark_occupied(fine_occupied, best_pos[0], best_pos[1], w_g, h_g)
 
             xc = best_pos[0] // self.fine_grids_per_coarse_cell
             yc = best_pos[1] // self.fine_grids_per_coarse_cell
@@ -797,7 +932,10 @@ class C2FPlaceEA:
             genotype = {}
             phenotype = [None] * self.num_nodes
             coarse_occupied = np.zeros((self.coarse_grid_size, self.coarse_grid_size), dtype=bool)
-            fine_occupied = np.zeros((self.global_grid_size, self.global_grid_size), dtype=bool)
+            fine_occupied = None if self.coarse_only else np.zeros(
+                (self.global_grid_size, self.global_grid_size), dtype=bool
+            )
+            net_bounds = self._new_net_bounds() if self.coarse_only else None
             placement_order = list(range(self.num_nodes))
             if self.random_init_order:
                 random.shuffle(placement_order)
@@ -805,12 +943,13 @@ class C2FPlaceEA:
             failed = False
             for idx in placement_order:
                 span = self.node_grid_spans[idx]
-                best_pos = self._coarse_greedy_place(idx, phenotype, coarse_occupied)
+                best_pos = self._coarse_greedy_place(idx, phenotype, coarse_occupied, net_bounds)
                 if best_pos is None:
                     last_failed_node = self.node_id_to_name[idx]
                     failed = True
                     break
-                best_pos = self._fine_greedy_place(idx, phenotype, fine_occupied, best_pos[0], best_pos[1])
+                if fine_occupied is not None:
+                    best_pos = self._fine_greedy_place(idx, phenotype, fine_occupied, best_pos[0], best_pos[1])
 
                 gx, gy = best_pos
                 xc = gx // self.fine_grids_per_coarse_cell
@@ -826,8 +965,11 @@ class C2FPlaceEA:
 
                 genotype[idx] = (xc, yc, xf, yf)
                 phenotype[idx] = (gx, gy)
+                if net_bounds is not None:
+                    self._extend_net_bounds(net_bounds, idx, gx, gy)
                 self._mark_occupied(coarse_occupied, xc, yc, span["w_c"], span["h_c"])
-                self._mark_occupied(fine_occupied, gx, gy, span["w_g"], span["h_g"])
+                if fine_occupied is not None:
+                    self._mark_occupied(fine_occupied, gx, gy, span["w_g"], span["h_g"])
 
             if not failed:
                 print(f"greedy solution finished, keys count: {len(genotype)}")
@@ -841,43 +983,7 @@ class C2FPlaceEA:
         if phenotype is None:
             phenotype = self._genotype_to_phenotype(genotype)
 
-        hpwl = 0.0
-        for net_idx, nodes in enumerate(self.evaluator.net_to_nodes):
-            pins = []
-            for node_i, node_name in enumerate(nodes):
-                node_idx = self.node_name_to_idx[node_name]
-                gx, gy = phenotype[node_idx]
-                px = gx * self.global_cell_width
-                py = gy * self.global_cell_height
-                ox, oy = self.evaluator.net_pin_offsets[net_idx][node_i]
-                pins.append((px + ox, py + oy))
-            if len(pins) <= 1:
-                continue
-            pins_arr = np.array(pins, dtype=np.float64)
-            hpwl += _numba_hpwl(pins_arr) * self.evaluator.net_weights[net_idx]
-
-        overlap = 0.0
-        placed_modules = []
-        for i in range(self.num_nodes):
-            name_i = self.node_id_to_name[i]
-            ni = self.node_info[name_i]
-            gxi, gyi = phenotype[i]
-            pxi = gxi * self.global_cell_width
-            pyi = gyi * self.global_cell_height
-            wi = ni["x"]
-            hi = ni["y"]
-
-            for (pxj, pyj, wj, hj) in placed_modules:
-                inter_w = min(pxi + wi, pxj + wj) - max(pxi, pxj)
-                inter_h = min(pyi + hi, pyj + hj) - max(pyi, pyj)
-                if inter_w > 0 and inter_h > 0:
-                    overlap += inter_w * inter_h
-            placed_modules.append((pxi, pyi, wi, hi))
-
-        congestion = self.evaluator.compute_rudy_congestion_from_phenotype(phenotype)
-
-        cost = hpwl + self.lambda_cong * congestion + self.lambda_overlap * overlap
-        return -cost, hpwl, overlap, congestion, phenotype
+        return (*self._evaluate_from_phenotype(phenotype), phenotype)
 
     def _evaluate_from_phenotype(self, phenotype):
 
@@ -896,25 +1002,11 @@ class C2FPlaceEA:
             pins_arr = np.array(pins, dtype=np.float64)
             hpwl += _numba_hpwl(pins_arr) * self.evaluator.net_weights[net_idx]
 
-        overlap = 0.0
-        placed_modules = []
-        for i in range(self.num_nodes):
-            name_i = self.node_id_to_name[i]
-            ni = self.node_info[name_i]
-            gxi, gyi = phenotype[i]
-            pxi = gxi * self.global_cell_width
-            pyi = gyi * self.global_cell_height
-            wi = ni["x"]
-            hi = ni["y"]
-
-            for (pxj, pyj, wj, hj) in placed_modules:
-                inter_w = min(pxi + wi, pxj + wj) - max(pxi, pxj)
-                inter_h = min(pyi + hi, pyj + hj) - max(pyi, pyj)
-                if inter_w > 0 and inter_h > 0:
-                    overlap += inter_w * inter_h
-            placed_modules.append((pxi, pyi, wi, hi))
-
-        congestion = self.evaluator.compute_rudy_congestion_from_phenotype(phenotype)
+        rectangles = np.empty((self.num_nodes, 4), dtype=np.float64)
+        rectangles[:, :2] = np.asarray(phenotype) * (self.global_cell_width, self.global_cell_height)
+        rectangles[:, 2:] = self.macro_dimensions
+        overlap = _overlap_area(rectangles)
+        congestion = 0.0 if self.hpwl_only else self.evaluator.compute_rudy_congestion_from_phenotype(phenotype)
 
         cost = hpwl + self.lambda_cong * congestion + self.lambda_overlap * overlap
         return -cost, hpwl, overlap, congestion
@@ -1014,7 +1106,7 @@ class C2FPlaceEA:
             self.ripup_ratio = old_ripup
 
             offspring = Individual(new_genotype, phenotype, fitness, hpwl, overlap, congestion)
-            is_valid = self.validate_individual(offspring).is_valid
+            is_valid = self.validate_individual(offspring, evaluated_overlap=offspring.overlap).is_valid
 
             improved = False
             saved_path = ""
@@ -1053,8 +1145,13 @@ class C2FPlaceEA:
         # Stage 2 Phase 2: Local Refinement (ripup & replace with smaller ratio)
         if verbose:
             stage2_schedule = "random [0.1,0.4]" if self.ripup_ratio_strategy == "random_stage" else f"{stage2_ripup_ratio}"
-            print(f"\n=== Stage 2 Phase 2: Local Refinement ({self.stage2_iters} iters, ripup_ratio={stage2_schedule}) ===")
-        for iteration in range(self.stage2_iters):
+            budget = "until convergence" if self.stage2_iters is None else f"{self.stage2_iters} iters"
+            print(f"\n=== Stage 2 Phase 2: Local Refinement ({budget}, ripup_ratio={stage2_schedule}) ===")
+        plateau = self.stage2_iters is None
+        phase2_reference = best_hpwl_individual.hpwl
+        self.convergence_checks = []
+        schedule = count() if plateau else range(self.stage2_iters)
+        for iteration in schedule:
             parent = self._tournament_select(population)
 
             old_ripup = self.ripup_ratio
@@ -1064,7 +1161,7 @@ class C2FPlaceEA:
             self.ripup_ratio = old_ripup
 
             offspring = Individual(new_genotype, phenotype, fitness, hpwl, overlap, congestion)
-            is_valid = self.validate_individual(offspring).is_valid
+            is_valid = self.validate_individual(offspring, evaluated_overlap=offspring.overlap).is_valid
 
             improved = False
             saved_path = ""
@@ -1095,8 +1192,20 @@ class C2FPlaceEA:
                 ripup_ratio=current_ripup_ratio,
             )
 
-            if verbose and (iteration + 1) % max(1, self.stage2_iters // 10) == 0:
-                print(f"  Iter {iteration+1}/{self.stage2_iters}: best_fitness={best_ever.fitness:.2e}, best_hpwl={best_hpwl_individual.hpwl:.2e}, overlap={best_ever.overlap:.2e}")
+            progress_interval = 1000 if plateau else max(1, self.stage2_iters // 10)
+            if verbose and (iteration + 1) % progress_interval == 0:
+                budget = "" if plateau else f"/{self.stage2_iters}"
+                print(f"  Iter {iteration+1}{budget}: best_fitness={best_ever.fitness:.2e}, best_hpwl={best_hpwl_individual.hpwl:.2e}, overlap={best_ever.overlap:.2e}")
+
+            if plateau and (iteration + 1) % self.CONVERGENCE_WINDOW == 0:
+                hpwl = best_hpwl_individual.hpwl
+                gain = (phase2_reference - hpwl) / phase2_reference if phase2_reference else 0.0
+                self.convergence_checks.append((iteration + 1, hpwl, gain))
+                if verbose:
+                    print(f"  Plateau check {iteration + 1}: gain={gain:.4%}, HPWL={hpwl:g}")
+                if gain < self.CONVERGENCE_GAIN:
+                    break
+                phase2_reference = hpwl
 
         stage3_schedule = self._stage3_schedule(self.stage3_mode, self.stage3_iters)
         if verbose:
@@ -1113,7 +1222,7 @@ class C2FPlaceEA:
                 copy.deepcopy(parent.genotype), mode=mode)
             fitness, hpwl, overlap, congestion, _ = self._evaluate(new_genotype, phenotype)
             offspring = Individual(new_genotype, phenotype, fitness, hpwl, overlap, congestion)
-            is_valid = self.validate_individual(offspring).is_valid
+            is_valid = self.validate_individual(offspring, evaluated_overlap=offspring.overlap).is_valid
 
             improved = False
             saved_path = ""
@@ -1168,7 +1277,7 @@ class C2FPlaceEA:
 
             fitness, hpwl, overlap, congestion, _ = self._evaluate(genotype, phenotype)
             individual = Individual(genotype, phenotype, fitness, hpwl, overlap, congestion)
-            is_valid = self.validate_individual(individual).is_valid
+            is_valid = self.validate_individual(individual, evaluated_overlap=individual.overlap).is_valid
             improved = False
             saved_path = ""
 
@@ -1279,7 +1388,7 @@ class C2FPlaceEA:
                 copy.deepcopy(best.genotype), mode=pass_mode)
             fitness, hpwl, overlap, congestion, new_phenotype = self._evaluate(new_genotype, new_phenotype)
             candidate = Individual(new_genotype, new_phenotype, fitness, hpwl, overlap, congestion)
-            if not self.validate_individual(candidate).is_valid:
+            if not self.validate_individual(candidate, evaluated_overlap=candidate.overlap).is_valid:
                 continue
             improved = candidate.hpwl < best.hpwl
             saved = ""
@@ -1371,7 +1480,8 @@ class C2FPlaceEA:
             f.write(f"# Benchmark: {benchmark_name}\n")
             f.write(f"# HPWL: {individual.hpwl:.2e}\n")
             f.write(f"# Overlap: {individual.overlap:.2e}\n")
-            f.write(f"# Congestion: {individual.congestion:.2e}\n\n")
+            congestion_label = "skipped" if self.hpwl_only else f"{individual.congestion:.2e}"
+            f.write(f"# Congestion: {congestion_label}\n\n")
 
             for idx in range(self.num_nodes):
                 node_name = self.node_id_to_name[idx]
@@ -1389,7 +1499,11 @@ if __name__ == "__main__":
     parser.add_argument("--coarse_grid", type=int, default=224, help="Coarse grid size")
     parser.add_argument("--pop_size", type=int, default=1)
     parser.add_argument("--stage1_iters", type=int, default=5000)
-    parser.add_argument("--stage2_iters", type=int, default=0)
+    parser.add_argument("--stage2_iters", type=int, default=None, help="Fixed local-replay budget (default: run until convergence)")
+    parser.add_argument("--hpwl_only", action="store_true",
+                        help="Skip RUDY congestion scoring while retaining legality checks")
+    parser.add_argument("--coarse_only", action="store_true",
+                        help="Skip fine-grid offsets during initialization and evolutionary replay")
     parser.add_argument("--stage3_iters", type=int, default=0)
     parser.add_argument("--stage3_mode", type=str, default="both_2", choices=["coarse", "fine", "both_1", "both_2"])
     parser.add_argument("--stage3_order", type=str, default="node_id", choices=["hpwl", "random", "node_id"])
@@ -1425,6 +1539,10 @@ if __name__ == "__main__":
             result_tag = f"{result_tag}_decilerand"
         if args.replace_order != "auto":
             result_tag = f"{result_tag}_repl{args.replace_order}"
+        if args.coarse_only:
+            result_tag = f"{result_tag}_coarse_only_g{args.coarse_grid}"
+        if args.hpwl_only:
+            result_tag = f"{result_tag}_hpwl_only"
         args.output = f"results/{args.benchmark}/{result_tag}/{args.benchmark}_c2fplace.pl"
 
     print(f"\nRunning C2FPlace-EA ...")
@@ -1435,6 +1553,8 @@ if __name__ == "__main__":
         stage1_iters=args.stage1_iters,
         stage2_iters=args.stage2_iters,
         stage3_iters=args.stage3_iters,
+        coarse_only=args.coarse_only,
+        hpwl_only=args.hpwl_only,
         stage3_mode=args.stage3_mode,
         stage3_order=args.stage3_order,
         ripup_ratio=args.ripup_ratio,
@@ -1450,7 +1570,8 @@ if __name__ == "__main__":
     print(f"\n=== Final Result ===")
     print(f"HPWL: {best.hpwl:.2e}")
     print(f"Overlap: {best.overlap:.2e}")
-    print(f"Congestion: {best.congestion:.2e}")
+    congestion_label = "skipped" if args.hpwl_only else f"{best.congestion:.2e}"
+    print(f"Congestion: {congestion_label}")
     print(f"Fitness: {best.fitness:.2e}")
 
     validation = ea.validate_individual(best)

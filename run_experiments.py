@@ -57,8 +57,6 @@ def build_command(args, benchmark, ripup_strategy, bbox_order, replace_order, ri
         str(args.pop_size),
         "--stage1_iters",
         str(args.stage1_iters),
-        "--stage2_iters",
-        str(args.stage2_iters),
         "--stage3_iters",
         str(args.stage3_iters),
         "--stage3_mode",
@@ -80,6 +78,8 @@ def build_command(args, benchmark, ripup_strategy, bbox_order, replace_order, ri
         "--replace_order",
         replace_order,
     ]
+    if args.stage2_iters is not None:
+        command.extend(["--stage2_iters", str(args.stage2_iters)])
     if args.random_init_order:
         command.append("--random_init_order")
     return command
@@ -119,7 +119,8 @@ def main():
     # ["128", "224", "256", "512", "1024"]
     parser.add_argument("--pop_size", type=int, default=20)
     parser.add_argument("--stage1_iters", type=int, default=5000)
-    parser.add_argument("--stage2_iters", type=int, default=5000)
+    parser.add_argument("--stage2_iters", type=int, default=None,
+                        help="Fixed local-replay budget (default: use convergence rule)")
     parser.add_argument("--stage3_iters", type=int, default=50)
     parser.add_argument("--stage3_mode", type=str, default="both_2", choices=["coarse", "fine", "both_1", "both_2"])
     parser.add_argument("--stage3_order", type=str, default="node_id", choices=["hpwl", "random", "node_id"])
