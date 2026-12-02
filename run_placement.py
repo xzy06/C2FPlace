@@ -3,6 +3,7 @@ import time
 import argparse
 from place_db import PlaceDB
 from c2fplace_ea import C2FPlaceEA
+from c2fplace_four_orientation import FourOrientationC2FPlace
 
 
 def main():
@@ -12,8 +13,14 @@ def main():
     parser.add_argument("--coarse_grid", type=int, default=256, help="Coarse grid size (default: 256)")
     parser.add_argument("--pop_size", type=int, default=20, help="Population size (default: 20)")
     parser.add_argument("--stage1_iters", type=int, default=5000, help="Stage 2 Phase 1 iterations (default: 5000)")
-    parser.add_argument("--stage2_iters", type=int, default=5000, help="Stage 2 Phase 2 iterations (default: 5000)")
-    parser.add_argument("--stage3_iters", type=int, default=50, help="Stage 3 iterations (default: 50)")
+    parser.add_argument("--stage2_iters", type=int, default=None, help="Fixed Stage 2 Phase 2 budget (default: stop after a 5000-evaluation window with <0.5% gain)")
+    parser.add_argument("--four_orientations", action="store_true",
+                        help="Jointly search N/W/S/E at every coarse-grid placement")
+    parser.add_argument("--hpwl_only", action="store_true",
+                        help="Skip RUDY congestion scoring while retaining legality checks")
+    parser.add_argument("--coarse_only", action="store_true",
+                        help="Skip fine-grid offsets during initialization and evolutionary replay")
+    parser.add_argument("--stage3_iters", type=int, default=None, help="Stage 3 iterations (default: 50 fixed-orientation, 0 four-orientation)")
     parser.add_argument("--stage3_mode", type=str, default="both_2", choices=["coarse", "fine", "both_1", "both_2"],
                         help="Stage 3: both_1 runs all coarse iterations then all fine iterations; both_2 runs coarse then fine each iteration (default: both_2)")
     parser.add_argument("--stage3_order", type=str, default="node_id", choices=["hpwl", "random", "node_id"],
@@ -34,6 +41,13 @@ def main():
                         help="Rip-up ratio schedule; decile_random samples [0.9,1.0] down to [0.0,0.1] across Stage 2 Phase 1")
     parser.add_argument("--output", type=str, default=None, help="Output .pl file path")
     args = parser.parse_args()
+    if args.stage3_iters is None:
+        args.stage3_iters = 0 if args.four_orientations else 50
+    if args.four_orientations:
+        if args.stage3_iters or args.ripup_strategy != "random":
+            parser.error("--four_orientations uses random rip-up and requires --stage3_iters 0")
+        args.coarse_only = True
+        args.hpwl_only = True
 
     print("=" * 70)
     print("C2FPlace-EA: Coarse-to-Fine Macro Placement")
@@ -47,7 +61,10 @@ def main():
     print(f"  - Coarse grid size: {args.coarse_grid}x{args.coarse_grid}")
     print(f"  - Population size: {args.pop_size}")
     print(f"  - Stage 2 Phase 1 iterations: {args.stage1_iters}")
-    print(f"  - Stage 2 Phase 2 iterations: {args.stage2_iters}")
+    local_budget = "until convergence" if args.stage2_iters is None else args.stage2_iters
+    print(f"  - Stage 2 Phase 2 iterations: {local_budget}")
+    print(f"  - HPWL-only objective: {args.hpwl_only}")
+    print(f"  - Coarse-only initialization and replay: {args.coarse_only}")
     print(f"  - Stage 3 iterations: {args.stage3_iters}")
     print(f"  - Stage 3 mode: {args.stage3_mode}")
     print(f"  - Stage 3 order: {args.stage3_order}")
@@ -59,13 +76,16 @@ def main():
     print(f"  - Ripup ratio strategy: {args.ripup_ratio_strategy}")
     print(f"  - Random seed: {args.seed}")
 
-    ea = C2FPlaceEA(
+    engine = FourOrientationC2FPlace if args.four_orientations else C2FPlaceEA
+    ea = engine(
         placedb,
         coarse_grid_size=args.coarse_grid,
         pop_size=args.pop_size,
         stage1_iters=args.stage1_iters,
         stage2_iters=args.stage2_iters,
         stage3_iters=args.stage3_iters,
+        coarse_only=args.coarse_only,
+        hpwl_only=args.hpwl_only,
         stage3_mode=args.stage3_mode,
         stage3_order=args.stage3_order,
         ripup_ratio=args.ripup_ratio,
@@ -92,6 +112,12 @@ def main():
             result_tag = f"{result_tag}_{ratio_tag}"
         if args.replace_order != "auto":
             result_tag = f"{result_tag}_repl{args.replace_order}"
+        if args.coarse_only:
+            result_tag = f"{result_tag}_coarse_only_g{args.coarse_grid}"
+        if args.four_orientations:
+            result_tag = f"{result_tag}_four_orientations"
+        if args.hpwl_only:
+            result_tag = f"{result_tag}_hpwl_only"
         output_dir = f"results/{args.benchmark}/{result_tag}/seed{args.seed}"
         os.makedirs(output_dir, exist_ok=True)
         output_path = f"{output_dir}/{args.benchmark}_c2fplace.pl"
@@ -107,7 +133,10 @@ def main():
     print("-" * 50)
     print(f"HPWL:       {best.hpwl:.4e}")
     print(f"Overlap:    {best.overlap:.4e}")
-    print(f"Congestion: {best.congestion:.4e}")
+    if args.hpwl_only:
+        print("Congestion: skipped")
+    else:
+        print(f"Congestion: {best.congestion:.4e}")
     print(f"Fitness:    {best.fitness:.4e}")
     print(f"Runtime:    {elapsed:.2f}s")
     print(f"Valid:      {validation.is_valid}")
